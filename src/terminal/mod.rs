@@ -1,8 +1,10 @@
 //! The `terminal` module draws frames into a rectangle of the terminal that a
 //! host program (the `tplay` command, or a TUI) gives it, and takes the
 //! host's commands (resize, grayscale, subtitles, overlays).
+pub mod pixels;
+
 use crate::{
-    StringInfo, TimedFrame,
+    Frame, Picture, StringInfo, TimedFrame,
     common::{errors::*, sync::PlaybackClock},
     msg::broker::Control as MediaControl,
     subtitle::SubtitleManager,
@@ -108,6 +110,9 @@ pub struct Terminal {
     origin: (u16, u16),
     /// Version of the host's layout applied (see `Layout`).
     layout_version: u64,
+    /// Pixel mode: encodes pictures; whether one is on screen.
+    pixel_encoder: pixels::Encoder,
+    pixels_shown: bool,
     /// Host rectangles on top of the video, and the cells they cover.
     overlays: Vec<Viewport>,
     mask: Vec<bool>,
@@ -161,6 +166,8 @@ impl Terminal {
             layout_version: 0,
             overlays: Vec::new(),
             mask: Vec::new(),
+            pixel_encoder: pixels::Encoder::new(),
+            pixels_shown: false,
             due: None,
             write_time: 0.0,
             prev_chars: Vec::new(),
@@ -259,6 +266,16 @@ impl Terminal {
                     self.state = State::Stopped;
                 }
             }
+        }
+        if self.pixels_shown {
+            // Take the picture down (the host may reuse the screen at once).
+            let lock = self.output_lock();
+            let _guard = Self::output_guard(&lock);
+            let mut buf = Vec::new();
+            pixels::delete(&mut buf);
+            let mut out = stdout().lock();
+            let _ = out.write_all(&buf);
+            let _ = out.flush();
         }
         Ok(())
     }
@@ -364,7 +381,72 @@ impl Terminal {
     /// # Errors
     ///
     /// Returns an error if there is an issue with the terminal operations.
-    fn draw(&mut self, (string, rgb_data): &StringInfo) -> IOResult<()> {
+    fn draw(&mut self, frame: &Frame) -> IOResult<()> {
+        match frame {
+            Frame::Pixels(picture) => self.draw_picture(picture),
+            Frame::Cells(cells) => {
+                if self.pixels_shown {
+                    // Leaving pixel mode: remove the picture, draw all cells.
+                    self.pixels_shown = false;
+                    let mut buf = Vec::new();
+                    pixels::delete(&mut buf);
+                    self.write_out(&buf)?;
+                    self.prev_rgb.clear();
+                    self.prev_chars.clear();
+                }
+                self.draw_cells(cells)
+            }
+        }
+    }
+
+    /// Writes `buf` under the host's output lock (unless the layout changed).
+    fn write_out(&self, buf: &[u8]) -> IOResult<()> {
+        let lock = self.output_lock();
+        let _guard = Self::output_guard(&lock);
+        if !self.layout_is_current() {
+            return Ok(());
+        }
+        let mut out = stdout().lock();
+        out.write_all(buf)?;
+        out.flush()
+    }
+
+    /// Draws a frame as a picture (kitty graphics protocol), centered in
+    /// the video's rectangle.
+    fn draw_picture(&mut self, picture: &Picture) -> IOResult<()> {
+        let rows_for_video = self.video_height();
+        if picture.cols > self.terminal_width || picture.rows > rows_for_video {
+            // Made for a bigger rectangle (a resize is in flight): skip it.
+            return Ok(());
+        }
+        if !self.pixels_shown {
+            // Entering pixel mode: clear the cells the text modes drew (their
+            // backgrounds would cover the picture), once.
+            self.blank(self.origin, self.terminal_width, rows_for_video)?;
+            self.pixels_shown = true;
+            self.prev_rgb.clear();
+            self.prev_chars.clear();
+        }
+        self.wait_until_due();
+        let started = std::time::Instant::now();
+        let x = self.origin.0 + (self.terminal_width - picture.cols) / 2;
+        let y = self.origin.1 + (rows_for_video - picture.rows) / 2;
+        let mut buf = std::mem::take(&mut self.out_buf);
+        buf.clear();
+        push_cursor_to(&mut buf, y as usize + 1, x as usize + 1);
+        self.pixel_encoder.encode(picture, &mut buf)?;
+        self.write_out(&buf)?;
+        pixels::record(
+            self.pixel_encoder.medium,
+            picture.rgb.len(),
+            buf.len(),
+            started.elapsed(),
+        );
+        self.out_buf = buf;
+        self.draw_subtitle()
+    }
+
+    fn draw_cells(&mut self, (string, rgb_data): &StringInfo) -> IOResult<()> {
         // Two-color frames (half blocks, sextants) have 6 bytes per character
         // instead of 3.
         self.cells.clear();
